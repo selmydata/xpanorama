@@ -31,6 +31,7 @@ Xpanorama is a standalone application. It does not modify or replace the stock O
 ### Filters and review
 
 - Built-in looks: Original, Natural, Portrait, Landscape, XPan Chrome, Golden Hour, and Mono.
+- Built-in looks use in-app RGB channel curves; they do not depend on external `.cube` files or a Camera2 LUT interface.
 - A dedicated image review screen with camera information.
 - Save the framed image from the review screen.
 
@@ -72,7 +73,7 @@ The exact output options depend on the selected capture settings and device supp
 - The 65:24 composition is produced by cropping the captured image; it is not a native panoramic sensor readout.
 - Digital zoom and crop reduce the amount of source image retained.
 - Camera2 capabilities differ between manufacturers and models. Some devices hide physical camera IDs or prevent third-party apps from opening them directly.
-- Filter previews and exported filter rendering may differ slightly.
+- On Android 13 (API 33) and later, the live preview uses a GPU shader that follows the same channel-curve transform as exported photos. Android 10–12 use a ColorMatrix preview fallback, which is an approximation.
 - RAW capture is only available when the camera and device expose a compatible RAW output.
 - This app does not reproduce OPPO's proprietary computational photography or Hasselblad's proprietary colour science.
 
