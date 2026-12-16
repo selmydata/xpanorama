@@ -26,9 +26,9 @@ import android.util.Size
 import android.view.Surface
 import java.io.File
 import java.io.FileOutputStream
+import java.util.IdentityHashMap
 import java.util.concurrent.Executor
 import kotlin.math.min
-import kotlin.math.sqrt
 
 class CameraController(
     private val ctx: Context,
@@ -53,18 +53,42 @@ class CameraController(
 
     class ShotResult(val jpeg: File, val dng: File?, val meta: ShotMeta)
 
-    private class Pending(val rawWanted: Boolean, val zoom: Float, val rotation: Int) {
+    private data class OpenRequest(
+        val requestId: Int,
+        val lens: LensInfo,
+        val texture: SurfaceTexture,
+        val previewSize: Size,
+        val raw: Boolean,
+        val attempt: Int
+    )
+
+    private class Pending(
+        val rawWanted: Boolean,
+        val zoom: Float,
+        val rotation: Int,
+        val generation: Int
+    ) {
         var jpeg: File? = null
         var result: TotalCaptureResult? = null
         var raw: Image? = null
+        var timeout: Runnable? = null
     }
+
+
 
     private val thread = HandlerThread("xpan-camera").also { it.start() }
     private val handler = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private val executor = Executor { handler.post(it) }
 
-    private var gen = 0
+    @Volatile private var gen = 0
+    private var requestId = 0
+    private var openingCount = 0
+    private var closingCount = 0
+    @Volatile private var released = false
+    private var pendingOpen: OpenRequest? = null
+    private val closeCompletions = IdentityHashMap<CameraDevice, Runnable>()
+
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
@@ -80,70 +104,136 @@ class CameraController(
     private var afRegions: Array<MeteringRectangle>? = null
     private var busy = false
     private var pending: Pending? = null
-    private var afterClose: Runnable? = null
     private var texture: SurfaceTexture? = null
     private var previewSize = Size(1280, 720)
 
+    companion object {
+        private const val CAPTURE_TIMEOUT_MS = 12_000L
+    }
+
     fun open(l: LensInfo, st: SurfaceTexture, preview: Size, raw: Boolean) {
         handler.post {
-            closeNow(Runnable {
-                val g = gen
-                lens = l
-                texture = st
-                previewSize = preview
-                chars = repo.chars[l.id]
-                wantRaw = raw && l.rawSize != null && l.standalone
-                ev = 0
-                afRegions = null
-                attemptOpen(g, if (l.standalone) 0 else 1)
-            })
+            if (released) return@post
+            requestId++
+            pendingOpen = OpenRequest(
+                requestId, l, st, preview, raw && l.rawSize != null && l.standalone,
+                if (l.standalone) 0 else 1
+            )
+            closeCurrent()
+            startPendingOpenIfReady()
         }
     }
 
     fun close() {
-        handler.post { closeNow(null) }
+        handler.post {
+            requestId++
+            pendingOpen = null
+            closeCurrent()
+            lens = null
+            texture = null
+            chars = null
+            physicalId = null
+            wantRaw = false
+            maybeStopThread()
+        }
     }
 
     fun release() {
         handler.post {
-            closeNow(null)
-            thread.quitSafely()
+            if (released) return@post
+            released = true
+            requestId++
+            pendingOpen = null
+            closeCurrent()
+            lens = null
+            texture = null
+            chars = null
+            physicalId = null
+            wantRaw = false
+            maybeStopThread()
         }
     }
 
-    private fun closeNow(after: Runnable?) {
+    private fun closeCurrent() {
         gen++
         busy = false
+        pending?.let { discardPending(it) }
+        pending = null
+
         try { session?.close() } catch (_: Exception) {}
         session = null
-        try { pending?.raw?.close() } catch (_: Exception) {}
-        pending = null
+        previewBuilder = null
+
         try { jpegReader?.close() } catch (_: Exception) {}
         jpegReader = null
         try { rawReader?.close() } catch (_: Exception) {}
         rawReader = null
-        previewBuilder = null
-        val d = device
+
+        val oldDevice = device
+        val oldSurface = previewSurface
         device = null
-        if (d == null) {
-            previewSurface?.release()
-            previewSurface = null
-            after?.run()
+        previewSurface = null
+
+        if (oldDevice == null) {
+            try { oldSurface?.release() } catch (_: Exception) {}
+            startPendingOpenIfReady()
+            maybeStopThread()
             return
         }
-        afterClose = Runnable {
-            previewSurface?.release()
-            previewSurface = null
-            after?.run()
-        }
-        try { d.close() } catch (_: Exception) { runAfterClose() }
-        handler.postDelayed({ runAfterClose() }, 700)
+
+        closeDetachedDevice(oldDevice, Runnable {
+            try { oldSurface?.release() } catch (_: Exception) {}
+        })
     }
 
-    private fun runAfterClose() {
-        val a = afterClose
-        afterClose = null
-        a?.run()
+    private fun closeDetachedDevice(d: CameraDevice, after: Runnable? = null) {
+        if (closeCompletions.containsKey(d)) return
+        closingCount++
+        var completed = false
+        lateinit var timeout: Runnable
+        val completion = Runnable {
+            if (completed) return@Runnable
+            completed = true
+            closeCompletions.remove(d)
+            handler.removeCallbacks(timeout)
+            closingCount = (closingCount - 1).coerceAtLeast(0)
+            after?.run()
+            startPendingOpenIfReady()
+            maybeStopThread()
+        }
+        timeout = Runnable { completion.run() }
+        closeCompletions[d] = completion
+        handler.postDelayed(timeout, 1500L)
+        try {
+            d.close()
+        } catch (_: Exception) {
+            completion.run()
+        }
+    }
+
+    private fun startPendingOpenIfReady() {
+        if (released || openingCount > 0 || closingCount > 0) return
+        val request = pendingOpen ?: return
+        if (request.requestId != requestId) {
+            pendingOpen = null
+            return
+        }
+        pendingOpen = null
+        lens = request.lens
+        texture = request.texture
+        previewSize = request.previewSize
+        chars = repo.chars[request.lens.id]
+        wantRaw = request.raw
+        ev = 0
+        afRegions = null
+        zoom = zoom.coerceAtLeast(1f)
+        attemptOpen(gen, request.attempt)
+    }
+
+    private fun maybeStopThread() {
+        if (released && openingCount == 0 && closingCount == 0 && closeCompletions.isEmpty()) {
+            thread.quitSafely()
+        }
     }
 
     private fun fail(msg: String) {
@@ -153,48 +243,84 @@ class CameraController(
     @SuppressLint("MissingPermission")
     private fun attemptOpen(g: Int, attempt: Int) {
         val l = lens ?: return
+        if (released || g != gen) return
         val camId: String
         val phys: String?
         val parent = l.parentId
         if (attempt == 0) {
-            camId = l.id; phys = null
+            camId = l.id
+            phys = null
         } else if (parent != null) {
-            camId = parent; phys = l.id
+            camId = parent
+            phys = l.id
         } else {
-            fail("Could not open lens ${l.id}")
+            fail("Could not open lens §{l.id}")
             return
         }
+
         physicalId = phys
+        openingCount++
+        var openingResolved = false
+        fun resolveOpening() {
+            if (!openingResolved) {
+                openingResolved = true
+                openingCount = (openingCount - 1).coerceAtLeast(0)
+            }
+        }
+
         try {
             repo.manager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
-                    if (g != gen) { d.close(); return }
+                    resolveOpening()
+                    if (g != gen || released) {
+                        closeDetachedDevice(d)
+                        return
+                    }
                     device = d
                     createSession(g, d, attempt)
                 }
 
                 override fun onDisconnected(d: CameraDevice) {
-                    d.close()
-                    if (g == gen) device = null
+                    resolveOpening()
+                    if (device === d) device = null
+                    if (g == gen && !released) fail("Camera §{l.id} disconnected")
+                    closeDetachedDevice(d)
                 }
 
                 override fun onClosed(d: CameraDevice) {
-                    runAfterClose()
+                    closeCompletions[d]?.run()
                 }
 
                 override fun onError(d: CameraDevice, error: Int) {
-                    d.close()
-                    if (g != gen) return
-                    device = null
-                    if (attempt == 0 && l.parentId != null) attemptOpen(g, 1)
-                    else fail("Could not open camera ${l.id} (error $error)")
+                    resolveOpening()
+                    if (device === d) device = null
+                    if (g != gen || released) {
+                        closeDetachedDevice(d)
+                        return
+                    }
+                    if (attempt == 0 && l.parentId != null) {
+                        closeDetachedDevice(d, Runnable {
+                            if (g == gen && pendingOpen == null && !released) reopen(1, false)
+                        })
+                    } else {
+                        closeDetachedDevice(d)
+                        fail("Could not open camera §{l.id} (error §{error})")
+                    }
                 }
             }, handler)
         } catch (e: Exception) {
-            if (attempt == 0 && l.parentId != null) attemptOpen(g, 1)
-            else fail("Could not open camera ${l.id}: ${e.message}")
+            resolveOpening()
+            if (g == gen && !released && attempt == 0 && l.parentId != null) {
+                attemptOpen(g, 1)
+            } else if (g == gen && !released) {
+                fail("Could not open camera §{l.id}: §{e.message}")
+            }
+            startPendingOpenIfReady()
+            maybeStopThread()
         }
     }
+
+
 
     private fun outCfg(s: Surface): OutputConfiguration {
         val c = OutputConfiguration(s)
@@ -226,40 +352,56 @@ class CameraController(
                 SessionConfiguration.SESSION_REGULAR, outs, executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
-                        if (g != gen) { s.close(); return }
+                        if (g != gen || released) {
+                            s.close()
+                            return
+                        }
                         session = s
                         startPreview()
                         val inf = info()
-                        main.post { cb.onReady(inf) }
+                        main.post { if (g == gen && !released) cb.onReady(inf) }
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        if (g != gen) return
+                        s.close()
+                        if (g != gen || released) return
                         if (wantRaw) reopen(attempt, false)
                         else if (attempt == 0 && l.parentId != null) reopen(1, false)
-                        else fail("Could not create a camera session for lens ${l.id}")
+                        else {
+                            fail("Could not create a camera session for lens §{l.id}")
+                            closeCurrent()
+                        }
                     }
                 })
             d.createCaptureSession(cfg)
         } catch (e: Exception) {
-            fail("Camera session error: ${e.message}")
+            if (g != gen || released) return
+            if (wantRaw) reopen(attempt, false)
+            else if (attempt == 0 && l.parentId != null) reopen(1, false)
+            else {
+                fail("Camera session error: §{e.message}")
+                closeCurrent()
+            }
         }
     }
 
     private fun reopen(attempt: Int, raw: Boolean) {
-        closeNow(Runnable {
-            val g = gen
-            wantRaw = raw
-            attemptOpen(g, attempt)
-        })
+        val l = lens ?: return
+        val st = texture ?: return
+        if (released) return
+        pendingOpen = OpenRequest(requestId, l, st, previewSize, raw, attempt)
+        closeCurrent()
+        startPendingOpenIfReady()
     }
+
+
 
     private fun info(): OpenInfo {
         val c = chars!!
         val l = lens!!
         val evr = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         val step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
-        val maxZoom = min(5f, sqrt(l.megapixels / 3f)).coerceAtLeast(1f)
+        val maxZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
         return OpenInfo(
             l, previewSize, physicalId == null,
             c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
@@ -326,7 +468,11 @@ class CameraController(
     }
 
     fun setZoom(z: Float) {
-        handler.post { zoom = z.coerceAtLeast(1f); updatePreview() }
+        handler.post {
+            val maxZoom = (chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+            zoom = z.coerceIn(1f, maxZoom)
+            updatePreview()
+        }
     }
 
     fun focusAt(nx: Float, ny: Float, bandFrac: Float, rot180: Boolean) {
@@ -365,22 +511,34 @@ class CameraController(
             val s = session
             val ps = previewSurface
             val c = chars
-            if (d == null || s == null || ps == null || c == null || busy) return@post
+            if (d == null || s == null || ps == null || c == null || busy || released) return@post
+
             busy = true
             val g = gen
-            val p = Pending(wantRaw, zoom, rotation)
+            val p = Pending(wantRaw, zoom, rotation, g)
             pending = p
+            p.timeout = Runnable {
+                if (pending === p && p.generation == gen) {
+                    failCapture(p, "Camera capture timed out; restarting the camera", restartCamera = true)
+                }
+            }
+            handler.postDelayed(p.timeout!!, CAPTURE_TIMEOUT_MS)
+
             val afm = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
             val hasAf = afm.any { it != CameraMetadata.CONTROL_AF_MODE_OFF }
             var fired = false
             val t0 = SystemClock.elapsedRealtime()
             val fire = Runnable {
-                if (!fired && g == gen) { fired = true; doCapture() }
+                if (!fired && pending === p && g == gen) {
+                    fired = true
+                    doCapture(p)
+                }
             }
             val waitCb = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
                 ) {
+                    if (pending !== p || g != gen) return
                     val af = result.get(CaptureResult.CONTROL_AF_STATE)
                     val ae = result.get(CaptureResult.CONTROL_AE_STATE)
                     val afOk = !hasAf || af == null ||
@@ -404,20 +562,25 @@ class CameraController(
                 previewBuilder?.let { s.setRepeatingRequest(it.build(), waitCb, handler) }
                 handler.postDelayed(fire, 1400)
             } catch (e: Exception) {
-                busy = false
-                pending = null
-                fail("Capture failed: ${e.message}")
+                failCapture(p, "Capture preparation failed: §{e.message}")
             }
         }
     }
 
-    private fun doCapture() {
+    private fun doCapture(p: Pending) {
+        if (pending !== p || p.generation != gen) return
         val d = device
         val s = session
         val jr = jpegReader
         val c = chars
-        val p = pending
-        if (d == null || s == null || jr == null || c == null || p == null) { busy = false; return }
+        if (d == null || s == null || jr == null || c == null) {
+            failCapture(p, "Camera is no longer ready; capture cancelled", restartCamera = true)
+            return
+        }
+        if (p.rawWanted && rawReader == null) {
+            failCapture(p, "RAW output is unavailable; capture cancelled", restartCamera = true)
+            return
+        }
         try {
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(jr.surface)
@@ -442,8 +605,9 @@ class CameraController(
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
                 ) {
+                    if (pending !== p || p.generation != gen) return
                     p.result = result
-                    tryFinish()
+                    tryFinish(p)
                     resumePreview()
                 }
 
@@ -451,19 +615,43 @@ class CameraController(
                     session: CameraCaptureSession, request: CaptureRequest,
                     failure: android.hardware.camera2.CaptureFailure
                 ) {
-                    busy = false
-                    try { pending?.raw?.close() } catch (_: Exception) {}
-                    pending = null
-                    resumePreview()
-                    fail("Capture failed")
+                    if (pending !== p || p.generation != gen) return
+                    failCapture(p, "Camera capture failed")
                 }
             }, handler)
         } catch (e: Exception) {
-            busy = false
-            pending = null
-            fail("Capture failed: ${e.message}")
+            failCapture(p, "Capture failed: §{e.message}")
         }
     }
+
+    private fun cancelPendingTimeout(p: Pending) {
+        p.timeout?.let { handler.removeCallbacks(it) }
+        p.timeout = null
+    }
+
+    private fun discardPending(p: Pending) {
+        cancelPendingTimeout(p)
+        try { p.raw?.close() } catch (_: Exception) {}
+        p.raw = null
+        try { p.jpeg?.delete() } catch (_: Exception) {}
+        p.jpeg = null
+    }
+
+    private fun failCapture(p: Pending, message: String, restartCamera: Boolean = false) {
+        if (pending !== p) return
+        discardPending(p)
+        pending = null
+        busy = false
+        fail(message)
+        if (restartCamera) {
+            val attempt = if (physicalId == null) 0 else 1
+            reopen(attempt, wantRaw)
+        } else {
+            resumePreview()
+        }
+    }
+
+
 
     private fun resumePreview() {
         val d = device ?: return
@@ -482,56 +670,78 @@ class CameraController(
     }
 
     private fun onJpeg(r: ImageReader) {
-        val img = r.acquireNextImage() ?: return
+        val img = try { r.acquireNextImage() } catch (_: Exception) { null } ?: return
         val p = pending
+        if (r !== jpegReader || p == null || p.generation != gen) {
+            img.close()
+            return
+        }
         try {
-            if (p == null) return
             val buf = img.planes[0].buffer
-            val f = File(ctx.cacheDir, "shot_${System.nanoTime()}.jpg")
+            val f = File(ctx.cacheDir, "shot_§{System.nanoTime()}.jpg")
             FileOutputStream(f).use { out ->
                 val ch = out.channel
                 while (buf.hasRemaining()) ch.write(buf)
             }
             p.jpeg = f
+        } catch (e: Exception) {
+            failCapture(p, "Could not read JPEG image: §{e.message}", restartCamera = true)
+            return
         } finally {
             img.close()
         }
-        tryFinish()
+        tryFinish(p)
     }
 
     private fun onRaw(r: ImageReader) {
-        val img = r.acquireNextImage() ?: return
+        val img = try { r.acquireNextImage() } catch (_: Exception) { null } ?: return
         val p = pending
-        if (p == null) { img.close(); return }
+        if (r !== rawReader || p == null || !p.rawWanted || p.generation != gen) {
+            img.close()
+            return
+        }
+        if (p.raw != null) {
+            img.close()
+            return
+        }
         p.raw = img
-        tryFinish()
+        tryFinish(p)
     }
 
     private fun exifInt(rot: Int) = when (rot) { 90 -> 6; 180 -> 3; 270 -> 8; else -> 1 }
 
-    private fun tryFinish() {
-        val p = pending ?: return
+    private fun tryFinish(p: Pending) {
+        if (pending !== p || p.generation != gen) return
         val res = p.result ?: return
         val jf = p.jpeg ?: return
         if (p.rawWanted && p.raw == null) return
+
+        cancelPendingTimeout(p)
         pending = null
         var dng: File? = null
         if (p.rawWanted) {
+            var dc: DngCreator? = null
             try {
-                val f = File(ctx.cacheDir, "shot_${System.nanoTime()}.dng")
-                val dc = DngCreator(chars!!, res)
+                val f = File(ctx.cacheDir, "shot_§{System.nanoTime()}.dng")
+                dc = DngCreator(chars ?: throw IllegalStateException("Camera metadata unavailable"), res)
                 dc.setOrientation(exifInt(p.rotation))
                 FileOutputStream(f).use { out -> dc.writeImage(out, p.raw!!) }
-                dc.close()
                 dng = f
             } catch (_: Exception) {
                 dng = null
             } finally {
+                try { dc?.close() } catch (_: Exception) {}
                 try { p.raw?.close() } catch (_: Exception) {}
+                p.raw = null
             }
         }
+
         busy = false
-        val l = lens!!
+        val l = lens ?: run {
+            jf.delete()
+            dng?.delete()
+            return
+        }
         val direct = physicalId == null
         val meta = ShotMeta(
             exposureNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
@@ -541,6 +751,8 @@ class CameraController(
             eq35 = l.eq35, zoom = p.zoom, rotation = p.rotation
         )
         val shot = ShotResult(jf, dng, meta)
-        main.post { cb.onShot(shot) }
+        main.post { if (!released && p.generation == gen) cb.onShot(shot) else { jf.delete(); dng?.delete() } }
     }
+
+
 }
