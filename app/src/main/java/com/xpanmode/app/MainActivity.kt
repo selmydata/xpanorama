@@ -103,8 +103,6 @@ class MainActivity : Activity(), CameraController.Callback {
         displayListener = listener
         dm.registerDisplayListener(listener, null)
 
-
-
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) initCamera()
         else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
     }
@@ -199,6 +197,7 @@ class MainActivity : Activity(), CameraController.Callback {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { surface = st; maybeOpen() }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { updateTransform() }
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                shooting = false
                 cam.close(); surface = null; openedLensId = null; info = null
                 return true
             }
