@@ -45,7 +45,9 @@ Camera features and available lenses vary by device. Android manufacturers can r
 
 ## Download
 
-Download the latest APK from the repository's [Releases](https://github.com/selmydata/xpanorama/releases)
+Download the latest APK from the repository's [Releases](https://github.com/selmydata/xpanorama/releases).
+
+For development builds, open the repository's [Actions](https://github.com/selmydata/xpanorama/actions) page and download the `xpanorama-nightly-signed-apk` artifact from a successful push run on the `nightly` branch. Nightly artifacts are signed using the configured release-keystore secrets so they can update an existing installation signed with the same certificate.
 
 ### Build locally with Android Studio
 
