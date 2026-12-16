@@ -199,7 +199,7 @@ class LensRepository(ctx: Context) {
                 .append(f1(l.megapixels)).append("MP (").append(l.jpegSize.width).append('×')
                 .append(l.jpegSize.height).append(")\n")
             sb.append("   OIS: ").append(if (l.hasOis) "yes" else "no")
-                .append(" · RAW: ").append(if (l.rawSize != null) "yes" else "no")
+                .append(" · RAW: ").append(when { l.rawSize == null -> "no"; !l.standalone -> "advertised (logical-only)"; else -> "yes" })
                 .append(" · Access: ").append(if (l.standalone) "direct" else "through logical camera ${l.parentId}")
                 .append("\n\n")
         }
