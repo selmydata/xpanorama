@@ -79,6 +79,61 @@ data class XpanFilter(
     }
 
     companion object {
+        /**
+         * AGSL equivalent of the channel lookup curve used by apply().
+         * This keeps the live preview on the same non-linear transform as exported JPEGs.
+         */
+        val previewShaderSource = """
+            uniform shader input;
+            uniform float uContrast;
+            uniform float uLift;
+            uniform float uSatQ;
+            uniform float uRed;
+            uniform float uGreen;
+            uniform float uBlue;
+            uniform float uMono;
+            uniform float uInvert;
+
+            float mapChannel(float value, float gain) {
+                float x = clamp(value * gain, 0.0, 1.0);
+                float smooth = x * x * (3.0 - 2.0 * x);
+                float amount = clamp((uContrast - 1.0) * 2.5, -1.0, 1.0);
+                x = x * (1.0 - amount) + smooth * amount;
+                x = uLift + x * (1.0 - uLift);
+                return floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+            }
+
+            vec4 main(vec2 coord) {
+                vec4 source = input.eval(coord);
+                if (uInvert > 0.5) {
+                    return vec4(vec3(1.0) - source.rgb, source.a);
+                }
+
+                vec3 rgb = vec3(
+                    mapChannel(source.r, uRed),
+                    mapChannel(source.g, uGreen),
+                    mapChannel(source.b, uBlue)
+                );
+
+                float luma8 = floor(
+                    (rgb.r * 255.0 * 54.0 +
+                     rgb.g * 255.0 * 183.0 +
+                     rgb.b * 255.0 * 19.0) / 256.0
+                );
+                float luma = luma8 / 255.0;
+
+                if (uMono > 0.5) {
+                    rgb = vec3(luma);
+                } else if (uSatQ != 256.0) {
+                    rgb.r = clamp(luma + floor((rgb.r * 255.0 - luma8) * uSatQ / 256.0) / 255.0, 0.0, 1.0);
+                    rgb.g = clamp(luma + floor((rgb.g * 255.0 - luma8) * uSatQ / 256.0) / 255.0, 0.0, 1.0);
+                    rgb.b = clamp(luma + floor((rgb.b * 255.0 - luma8) * uSatQ / 256.0) / 255.0, 0.0, 1.0);
+                }
+
+                return vec4(rgb, source.a);
+            }
+        """.trimIndent()
+
         val all: List<XpanFilter> = listOf(
             XpanFilter("Original"),
             XpanFilter("Natural", contrast = 1.06f, lift = 0.012f, sat = 0.94f, r = 1.01f, b = 0.985f),
