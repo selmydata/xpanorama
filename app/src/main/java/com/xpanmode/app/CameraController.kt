@@ -237,7 +237,7 @@ class CameraController(
     }
 
     private fun fail(msg: String) {
-        main.post { cb.onError(msg) }
+        main.post { if (!released) cb.onError(msg) }
     }
 
     @SuppressLint("MissingPermission")
@@ -283,8 +283,12 @@ class CameraController(
                 override fun onDisconnected(d: CameraDevice) {
                     resolveOpening()
                     if (device === d) device = null
-                    if (g == gen && !released) fail("Camera ${l.id} disconnected")
-                    closeDetachedDevice(d)
+                    closeDetachedDevice(d, Runnable {
+                        if (g == gen && !released) {
+                            closeCurrent()
+                            fail("Camera ${l.id} disconnected")
+                        }
+                    })
                 }
 
                 override fun onClosed(d: CameraDevice) {
@@ -303,8 +307,12 @@ class CameraController(
                             if (g == gen && pendingOpen == null && !released) reopen(1, false)
                         })
                     } else {
-                        closeDetachedDevice(d)
-                        fail("Could not open camera ${l.id} (error ${error})")
+                        closeDetachedDevice(d, Runnable {
+                            if (g == gen && !released) {
+                                closeCurrent()
+                                fail("Could not open camera ${l.id} (error ${error})")
+                            }
+                        })
                     }
                 }
             }, handler)
