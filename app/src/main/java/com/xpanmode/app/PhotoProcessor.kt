@@ -18,6 +18,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,33 +70,44 @@ object PhotoProcessor {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bmp: Bitmap = try {
-            dec.decodeRegion(region, opts)
-        } catch (e: OutOfMemoryError) {
-            opts.inSampleSize = 2
-            dec.decodeRegion(region, opts)
+            try {
+                dec.decodeRegion(region, opts)
+            } catch (_: OutOfMemoryError) {
+                opts.inSampleSize = 2
+                dec.decodeRegion(region, opts)
+            }
+        } finally {
+            dec.recycle()
         }
-        dec.recycle()
 
-        filter.apply(bmp)
+
 
         val out = File(ctx.cacheDir, "$base.jpg")
-        FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 100, it) }
-        val outW = bmp.width
-        val outH = bmp.height
-        bmp.recycle()
+        try {
+            filter.apply(bmp)
+            val outW = bmp.width
+            val outH = bmp.height
+            FileOutputStream(out).use {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 100, it)) {
+                    throw IOException("Could not encode the panoramic image")
+                }
+            }
 
-        writeExif(out, m, outW, outH)
-        val uri = saveFile(ctx, out, "$base.jpg", "image/jpeg")
-        out.delete()
-
-        if (prefs.keepOriginal) saveFile(ctx, shot.jpeg, "${base}_FULL.jpg", "image/jpeg")
-        shot.dng?.let { saveFile(ctx, it, "$base.dng", "image/x-adobe-dng") }
-        if (prefs.autoFrame) {
-            val dev = prefs.deviceName.ifBlank { defaultDeviceName() }
-            saveFramed(ctx, uri, dev)
+            writeExif(out, m, outW, outH)
+            val uri = saveFile(ctx, out, "$base.jpg", "image/jpeg")
+            if (prefs.keepOriginal) saveFile(ctx, shot.jpeg, "${base}_FULL.jpg", "image/jpeg")
+            shot.dng?.let { saveFile(ctx, it, "$base.dng", "image/x-adobe-dng") }
+            if (prefs.autoFrame) {
+                val dev = prefs.deviceName.ifBlank { defaultDeviceName() }
+                saveFramed(ctx, uri, dev)
+            }
+            return uri
+        } finally {
+            bmp.recycle()
+            out.delete()
         }
-        return uri
-    }
+
+
 
     private fun writeExif(f: File, m: CameraController.ShotMeta, w: Int, h: Int) {
         val ex = ExifInterface(f)
@@ -124,12 +136,27 @@ object PhotoProcessor {
         val cr = ctx.contentResolver
         val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("Could not create a file in the media library")
-        cr.openOutputStream(uri)!!.use { os -> FileInputStream(file).use { it.copyTo(os) } }
-        values.clear()
-        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-        cr.update(uri, values, null, null)
-        return uri
+
+        try {
+            val output = cr.openOutputStream(uri)
+                ?: throw IOException("Could not open the new media item for writing")
+            output.use { stream ->
+                FileInputStream(file).use { input -> input.copyTo(stream) }
+            }
+
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            if (cr.update(uri, values, null, null) <= 0) {
+                throw IOException("Could not publish the saved media item")
+            }
+            return uri
+        } catch (t: Throwable) {
+            runCatching { cr.delete(uri, null, null) }
+            throw t
+        }
     }
+
+
 
     fun decodeUpright(ctx: Context, uri: Uri, maxW: Int): Bitmap? {
         val cr = ctx.contentResolver
@@ -233,10 +260,18 @@ object PhotoProcessor {
         val bmp = compose(ctx, uri, 4096, device) ?: return null
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val f = File(ctx.cacheDir, "frame_$stamp.jpg")
-        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 96, it) }
-        bmp.recycle()
-        val res = saveFile(ctx, f, "XPAN_${stamp}_FRAME.jpg", "image/jpeg")
-        f.delete()
-        return res
+        try {
+            FileOutputStream(f).use {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 96, it)) {
+                    throw IOException("Could not encode the framed image")
+                }
+            }
+            return saveFile(ctx, f, "XPAN_${stamp}_FRAME.jpg", "image/jpeg")
+        } finally {
+            bmp.recycle()
+            f.delete()
+        }
     }
+
+
 }
