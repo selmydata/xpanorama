@@ -488,6 +488,27 @@ class MainActivity : Activity(), CameraController.Callback {
             cb.setOnCheckedChangeListener { _, c -> set(c) }
             col.addView(cb)
         }
+        val selectedLens = entries.getOrNull(selected)?.lens
+        val selectedCameraInfo = info?.takeIf { selectedLens != null && it.lens.id == selectedLens.id }
+        val rawStatus = TextView(this).apply {
+            textSize = 12f
+            setPadding(0, 0, 0, pad / 2)
+            text = when {
+                selectedLens == null ->
+                    "RAW availability is unknown until a camera is selected."
+                selectedLens.rawSize == null ->
+                    "The selected lens does not advertise RAW_SENSOR output through Camera2."
+                !selectedLens.standalone ->
+                    "RAW is advertised, but this lens is accessed through a logical camera. This capture path cannot save its RAW output."
+                selectedCameraInfo?.raw == true ->
+                    "RAW DNG capture is active for the selected camera."
+                prefs.saveRaw && selectedCameraInfo != null ->
+                    "RAW is advertised, but this Camera2 session fell back to JPEG-only capture."
+                else ->
+                    "RAW_SENSOR output is advertised by the selected camera. Enable the option below to save DNG."
+            }
+        }
+        col.addView(rawStatus)
         check("Also save a RAW (DNG) file when supported by the lens", prefs.saveRaw) { prefs.saveRaw = it }
         check("Keep the original full-frame photo (uncropped, unfiltered)", prefs.keepOriginal) { prefs.keepOriginal = it }
         check("Automatically save an additional framed photo with camera settings", prefs.autoFrame) { prefs.autoFrame = it }
