@@ -261,6 +261,7 @@ class CameraController(
         physicalId = phys
         openingCount++
         var openingResolved = false
+        var openingFailed = false
         fun resolveOpening() {
             if (!openingResolved) {
                 openingResolved = true
@@ -272,7 +273,7 @@ class CameraController(
             repo.manager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     resolveOpening()
-                    if (g != gen || released) {
+                    if (openingFailed || g != gen || released) {
                         closeDetachedDevice(d)
                         return
                     }
@@ -282,6 +283,7 @@ class CameraController(
 
                 override fun onDisconnected(d: CameraDevice) {
                     resolveOpening()
+                    openingFailed = true
                     if (device === d) device = null
                     closeDetachedDevice(d, Runnable {
                         if (g == gen && !released) {
@@ -297,6 +299,7 @@ class CameraController(
 
                 override fun onError(d: CameraDevice, error: Int) {
                     resolveOpening()
+                    openingFailed = true
                     if (device === d) device = null
                     if (g != gen || released) {
                         closeDetachedDevice(d)
@@ -519,7 +522,11 @@ class CameraController(
             val s = session
             val ps = previewSurface
             val c = chars
-            if (d == null || s == null || ps == null || c == null || busy || released) return@post
+            if (released || busy) return@post
+            if (d == null || s == null || ps == null || c == null) {
+                fail("Camera is not ready")
+                return@post
+            }
 
             busy = true
             val g = gen
@@ -624,7 +631,7 @@ class CameraController(
                     failure: android.hardware.camera2.CaptureFailure
                 ) {
                     if (pending !== p || p.generation != gen) return
-                    failCapture(p, "Camera capture failed")
+                    failCapture(p, "Camera capture failed", restartCamera = true)
                 }
             }, handler)
         } catch (e: Exception) {
@@ -729,13 +736,15 @@ class CameraController(
         var dng: File? = null
         if (p.rawWanted) {
             var dc: DngCreator? = null
+            var rawFile: File? = null
             try {
-                val f = File(ctx.cacheDir, "shot_${System.nanoTime()}.dng")
+                rawFile = File(ctx.cacheDir, "shot_${System.nanoTime()}.dng")
                 dc = DngCreator(chars ?: throw IllegalStateException("Camera metadata unavailable"), res)
                 dc.setOrientation(exifInt(p.rotation))
-                FileOutputStream(f).use { out -> dc.writeImage(out, p.raw!!) }
-                dng = f
+                FileOutputStream(rawFile).use { out -> dc.writeImage(out, p.raw!!) }
+                dng = rawFile
             } catch (_: Exception) {
+                rawFile?.delete()
                 dng = null
             } finally {
                 try { dc?.close() } catch (_: Exception) {}
