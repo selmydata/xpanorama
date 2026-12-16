@@ -254,7 +254,7 @@ class CameraController(
             camId = parent
             phys = l.id
         } else {
-            fail("Could not open lens §{l.id}")
+            fail("Could not open lens ${l.id}")
             return
         }
 
@@ -283,7 +283,7 @@ class CameraController(
                 override fun onDisconnected(d: CameraDevice) {
                     resolveOpening()
                     if (device === d) device = null
-                    if (g == gen && !released) fail("Camera §{l.id} disconnected")
+                    if (g == gen && !released) fail("Camera ${l.id} disconnected")
                     closeDetachedDevice(d)
                 }
 
@@ -304,7 +304,7 @@ class CameraController(
                         })
                     } else {
                         closeDetachedDevice(d)
-                        fail("Could not open camera §{l.id} (error §{error})")
+                        fail("Could not open camera ${l.id} (error ${error})")
                     }
                 }
             }, handler)
@@ -313,7 +313,7 @@ class CameraController(
             if (g == gen && !released && attempt == 0 && l.parentId != null) {
                 attemptOpen(g, 1)
             } else if (g == gen && !released) {
-                fail("Could not open camera §{l.id}: §{e.message}")
+                fail("Could not open camera ${l.id}: ${e.message}")
             }
             startPendingOpenIfReady()
             maybeStopThread()
@@ -368,7 +368,7 @@ class CameraController(
                         if (wantRaw) reopen(attempt, false)
                         else if (attempt == 0 && l.parentId != null) reopen(1, false)
                         else {
-                            fail("Could not create a camera session for lens §{l.id}")
+                            fail("Could not create a camera session for lens ${l.id}")
                             closeCurrent()
                         }
                     }
@@ -379,7 +379,7 @@ class CameraController(
             if (wantRaw) reopen(attempt, false)
             else if (attempt == 0 && l.parentId != null) reopen(1, false)
             else {
-                fail("Camera session error: §{e.message}")
+                fail("Camera session error: ${e.message}")
                 closeCurrent()
             }
         }
@@ -562,7 +562,7 @@ class CameraController(
                 previewBuilder?.let { s.setRepeatingRequest(it.build(), waitCb, handler) }
                 handler.postDelayed(fire, 1400)
             } catch (e: Exception) {
-                failCapture(p, "Capture preparation failed: §{e.message}")
+                failCapture(p, "Capture preparation failed: ${e.message}")
             }
         }
     }
@@ -620,7 +620,7 @@ class CameraController(
                 }
             }, handler)
         } catch (e: Exception) {
-            failCapture(p, "Capture failed: §{e.message}")
+            failCapture(p, "Capture failed: ${e.message}")
         }
     }
 
@@ -678,14 +678,14 @@ class CameraController(
         }
         try {
             val buf = img.planes[0].buffer
-            val f = File(ctx.cacheDir, "shot_§{System.nanoTime()}.jpg")
+            val f = File(ctx.cacheDir, "shot_${System.nanoTime()}.jpg")
             FileOutputStream(f).use { out ->
                 val ch = out.channel
                 while (buf.hasRemaining()) ch.write(buf)
             }
             p.jpeg = f
         } catch (e: Exception) {
-            failCapture(p, "Could not read JPEG image: §{e.message}", restartCamera = true)
+            failCapture(p, "Could not read JPEG image: ${e.message}", restartCamera = true)
             return
         } finally {
             img.close()
@@ -722,7 +722,7 @@ class CameraController(
         if (p.rawWanted) {
             var dc: DngCreator? = null
             try {
-                val f = File(ctx.cacheDir, "shot_§{System.nanoTime()}.dng")
+                val f = File(ctx.cacheDir, "shot_${System.nanoTime()}.dng")
                 dc = DngCreator(chars ?: throw IllegalStateException("Camera metadata unavailable"), res)
                 dc.setOrientation(exifInt(p.rotation))
                 FileOutputStream(f).use { out -> dc.writeImage(out, p.raw!!) }
@@ -751,7 +751,7 @@ class CameraController(
             eq35 = l.eq35, zoom = p.zoom, rotation = p.rotation
         )
         val shot = ShotResult(jf, dng, meta)
-        main.post { if (!released && p.generation == gen) cb.onShot(shot) else { jf.delete(); dng?.delete() } }
+        main.post { if (!released) cb.onShot(shot) else { jf.delete(); dng?.delete() } }
     }
 
 
