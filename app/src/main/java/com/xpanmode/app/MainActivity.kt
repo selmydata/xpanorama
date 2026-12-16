@@ -11,6 +11,8 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
@@ -65,6 +67,8 @@ class MainActivity : Activity(), CameraController.Callback {
     private var reviewUri: Uri? = null
     private val exec = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    private var previewShader: RuntimeShader? = null
+    private var shaderPreviewFailed = false
     private var sound: MediaActionSound? = null
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -303,6 +307,34 @@ class MainActivity : Activity(), CameraController.Callback {
 
     private fun setTexturePaint(invert: Boolean) {
         val f = XpanFilter.all[prefs.filter.coerceIn(0, XpanFilter.all.size - 1)]
+
+        // RuntimeShader is available from Android 13 (API 33). It applies the same
+        // channel curve as XpanFilter.apply(), rather than the old linear preview
+        // approximation. Older Android versions retain the ColorMatrix fallback.
+        if (Build.VERSION.SDK_INT >= 33 && !shaderPreviewFailed) {
+            try {
+                val shader = previewShader ?: RuntimeShader(XpanFilter.previewShaderSource).also {
+                    previewShader = it
+                }
+                shader.setFloatUniform("uContrast", if (invert) 1f else f.contrast)
+                shader.setFloatUniform("uLift", if (invert) 0f else f.lift)
+                shader.setFloatUniform("uSatQ", if (invert) 256f else (f.sat * 256f).toInt().toFloat())
+                shader.setFloatUniform("uRed", if (invert) 1f else f.r)
+                shader.setFloatUniform("uGreen", if (invert) 1f else f.g)
+                shader.setFloatUniform("uBlue", if (invert) 1f else f.b)
+                shader.setFloatUniform("uMono", if (!invert && f.mono) 1f else 0f)
+                shader.setFloatUniform("uInvert", if (invert) 1f else 0f)
+
+                ui.texture.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                ui.texture.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "input"))
+                return
+            } catch (_: RuntimeException) {
+                // Keep the camera usable if a vendor's GPU driver rejects AGSL.
+                shaderPreviewFailed = true
+                ui.texture.setRenderEffect(null)
+            }
+        }
+
         val paint = Paint()
         paint.colorFilter = ColorMatrixColorFilter(if (invert) XpanFilter.invertMatrix() else f.previewMatrix())
         ui.texture.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
