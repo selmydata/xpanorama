@@ -66,6 +66,8 @@ class MainActivity : Activity(), CameraController.Callback {
     private val exec = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var sound: MediaActionSound? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
     private val chips = ArrayList<TextView>()
     private val hideTray = Runnable { ui.tray.visibility = View.GONE }
 
@@ -91,11 +93,17 @@ class MainActivity : Activity(), CameraController.Callback {
         }
 
         setupUi()
-        (getSystemService(DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(object : DisplayManager.DisplayListener {
+        val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) { updateTransform() }
-        }, null)
+        }
+        displayManager = dm
+        displayListener = listener
+        dm.registerDisplayListener(listener, null)
+
+
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) initCamera()
         else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
@@ -105,7 +113,6 @@ class MainActivity : Activity(), CameraController.Callback {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             initCamera()
-            maybeOpen()
         } else {
             toast("Camera permission is required to use Xpan-Mode")
             finish()
@@ -121,6 +128,7 @@ class MainActivity : Activity(), CameraController.Callback {
 
     override fun onPause() {
         resumed = false
+        shooting = false
         cam.close()
         openedLensId = null
         info = null
@@ -129,6 +137,10 @@ class MainActivity : Activity(), CameraController.Callback {
     }
 
     override fun onDestroy() {
+        displayListener?.let { listener -> displayManager?.unregisterDisplayListener(listener) }
+        displayListener = null
+        displayManager = null
+        main.removeCallbacks(hideTray)
         cam.release()
         exec.shutdown()
         sound?.release()
@@ -379,7 +391,6 @@ class MainActivity : Activity(), CameraController.Callback {
         ui.shutter.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         ui.fx.play { inv -> setTexturePaint(inv) }
         cam.capture(jpegRotation(i))
-        main.postDelayed({ shooting = false }, 6000)
     }
 
     override fun onShot(shot: CameraController.ShotResult) {
