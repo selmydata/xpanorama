@@ -45,7 +45,7 @@ Camera features and available lenses vary by device. Android manufacturers can r
 
 ## Download
 
-Download the latest APK from the repository's [Releases](https://github.com/id10syncrat1c/xpanorama/releases)
+Download the latest APK from the repository's [Releases](https://github.com/selmydata/xpanorama/releases)
 
 ### Build locally with Android Studio
 
@@ -84,4 +84,4 @@ For upstream changes and original project history, see the [upstream repository]
 
 ## Project status
 
-This repository is an early fork. Changes, compatibility fixes, and documentation updates may be made independently of upstream. Check the repository's Actions runs and commit history for the current state of the project.
+Xpanorama v1.0.0 is the first published release. The `nightly` branch is used for ongoing fixes and validation before changes are merged into `main`. Check the repository's Actions runs for build results and test APK artifacts.
