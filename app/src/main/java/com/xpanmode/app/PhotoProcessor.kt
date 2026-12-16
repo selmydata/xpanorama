@@ -106,8 +106,7 @@ object PhotoProcessor {
             bmp.recycle()
             out.delete()
         }
-
-
+    }
 
     private fun writeExif(f: File, m: CameraController.ShotMeta, w: Int, h: Int) {
         val ex = ExifInterface(f)
